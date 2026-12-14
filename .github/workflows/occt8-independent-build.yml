@@ -1,0 +1,116 @@
+name: Build OCCT 8.0.2 twice from C++ source
+on:
+  push:
+    paths: ['.github/workflows/occt8-independent-build.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Clean Linux build ${{ matrix.copy }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [A, B]
+    env:
+      FACADE: 5c017142d5d9e4860b93ee499f501c806501ef7b
+      OCCT: a9620f61e167ebaef90a15d61d25ebe00a6a8720
+      SDK: a620cf1d71c62dfdfbb0c01fe0a371e2af2dda6c
+      RUSTUP_TOOLCHAIN: '1.95.0'
+      LC_ALL: C.UTF-8
+      TZ: UTC
+      CCACHE_DISABLE: '1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.11.1'
+          package-manager-cache: false
+      - name: Get public sources and tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir occt-output
+          git init occt-source
+          git -C occt-source fetch --depth 1 https://github.com/andymai/occt-wasm.git "$FACADE"
+          git -C occt-source checkout --detach FETCH_HEAD
+          test "$(git -C occt-source rev-parse HEAD)" = "$FACADE"
+          git -C occt-source submodule update --init --recursive --depth 1
+          test "$(git -C occt-source/occt rev-parse HEAD)" = "$OCCT"
+          git init emsdk-source
+          git -C emsdk-source fetch --depth 1 https://github.com/emscripten-core/emsdk.git "$SDK"
+          git -C emsdk-source checkout --detach FETCH_HEAD
+          test "$(git -C emsdk-source rev-parse HEAD)" = "$SDK"
+          emsdk-source/emsdk install 5.0.3
+          emsdk-source/emsdk activate 5.0.3
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Compile OCCT and link WASM from scratch
+        shell: bash
+        run: |
+          set -eo pipefail
+          source "$RUNNER_TEMP/emsdk-source/emsdk_env.sh"
+          set -u
+          cd "$RUNNER_TEMP/occt-source"
+          out="$RUNNER_TEMP/occt-output"
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export EMCC_CORES=2 CMAKE_BUILD_PARALLEL_LEVEL=2 CARGO_BUILD_JOBS=2
+          test ! -e occt/build
+          test ! -e build
+          test ! -e dist/occt-wasm.wasm
+          {
+            date -u --iso-8601=seconds
+            git rev-parse HEAD
+            git submodule status --recursive
+            git -C "$RUNNER_TEMP/emsdk-source" rev-parse HEAD
+            echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
+            echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+            uname -a; nproc; free -h; df -h .
+            emcc --version
+            "$EMSDK/upstream/bin/clang" --version
+            "$EMSDK/upstream/bin/wasm-opt" --version
+            cmake --version; ninja --version; rustc -Vv; cargo --version
+            node --version; npm --version
+            dpkg-query -W cmake ninja-build libc6 libstdc++6 python3
+            sha256sum Cargo.lock ts/package-lock.json scripts/fetch-rapidjson.sh
+          } | tee "$out/environment.txt"
+          bash scripts/fetch-rapidjson.sh
+          tar -czf "$out/rapidjson-patched.tar.gz" -C 3rdparty rapidjson
+          git archive --format=tar.gz --prefix=occt-wasm/ -o "$out/facade-source.tar.gz" "$FACADE"
+          git -C occt archive --format=tar.gz --prefix=occt/ -o "$out/occt-source.tar.gz" "$OCCT"
+          /usr/bin/time -v -o "$out/compile-occt.time" cargo xtask build-occt 2>&1 | tee "$out/compile-occt.log"
+          /usr/bin/time -v -o "$out/link-wasm.time" cargo xtask build --release 2>&1 | tee "$out/link-wasm.log"
+          cp occt/build/CMakeCache.txt "$out/"
+          git -C occt diff --binary > "$out/occt-local.patch"
+          git diff --binary --ignore-submodules > "$out/facade-local.patch"
+      - name: Build matching JS facade and package artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/occt-source"
+          out="$RUNNER_TEMP/occt-output"
+          npm ci --ignore-scripts --prefix ts
+          /usr/bin/time -v -o "$out/build-js.time" npm run build --prefix ts
+          mkdir "$out/module" "$out/licenses"
+          cp -a ts/dist/. "$out/module/"
+          printf '{"type":"module"}\n' > "$out/module/package.json"
+          cp LICENSE-MIT LICENSE-APACHE LICENSE_RAPIDJSON.txt occt/LICENSE_LGPL_21.txt occt/OCCT_LGPL_EXCEPTION.txt "$out/licenses/"
+          printf 'This artifact uses Open CASCADE Technology (OCCT).\nOCCT in the WebAssembly module is licensed under LGPL-2.1-only with the OCCT exception.\nThe corresponding source and build records are included in this archive.\n' > "$out/licenses/NOTICE.txt"
+          (
+            cd "$out"
+            find module -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+            wc -c module/occt-wasm.wasm module/occt-wasm.js > binary-sizes.txt
+            cat binary-sizes.txt SHA256SUMS
+          )
+      - name: Upload compiled results, source and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: occt-wasm-${{ matrix.copy }}
+          path: ${{ runner.temp }}/occt-output/
+          retention-days: 7
+          if-no-files-found: warn
+
