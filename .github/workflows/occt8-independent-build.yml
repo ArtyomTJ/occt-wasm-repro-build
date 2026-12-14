@@ -74,7 +74,8 @@ jobs:
             "$EMSDK/upstream/bin/wasm-opt" --version
             cmake --version; ninja --version; rustc -Vv; cargo --version
             node --version; npm --version
-            dpkg-query -W cmake ninja-build libc6 libstdc++6 python3
+            dpkg-query -W libc6 libstdc++6 python3
+            sha256sum "$(command -v cmake)" "$(command -v ninja)"
             sha256sum Cargo.lock ts/package-lock.json scripts/fetch-rapidjson.sh
           } | tee "$out/environment.txt"
           bash scripts/fetch-rapidjson.sh
